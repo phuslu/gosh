@@ -17,8 +17,10 @@ import (
 	"io/fs"
 	"os"
 	"os/signal"
+	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -129,14 +131,7 @@ func New(c Config) (*Shell, error) {
 		s.stdin = strings.NewReader("")
 	}
 	s.runnerStdin = s.stdin
-	s.stdout = c.Stdout
-	if s.stdout == nil {
-		s.stdout = io.Discard
-	}
-	s.stderr = c.Stderr
-	if s.stderr == nil {
-		s.stderr = io.Discard
-	}
+	s.stdout, s.stderr = syncWriters(c.Stdout, c.Stderr)
 	s.env = environWithDefaultShell(c.Env)
 
 	command, err := parseCommand(s.args)
@@ -196,6 +191,53 @@ func New(c Config) (*Shell, error) {
 	return s, nil
 }
 
+// lockedWriter serializes concurrent writes to non-file io.Writers (such as
+// bytes.Buffer) shared across pipelines and background jobs, and intentionally
+// omits io.ReaderFrom so os/exec's io.Copy cannot call bytes.Buffer.ReadFrom
+// while another goroutine appends to the buffer.
+type lockedWriter struct {
+	mu *sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+func syncWriters(stdout, stderr io.Writer) (io.Writer, io.Writer) {
+	if stdout == nil {
+		stdout = io.Discard
+	}
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	wrap := func(w io.Writer, mu *sync.Mutex) io.Writer {
+		if w == io.Discard {
+			return w
+		}
+		if _, ok := w.(*os.File); ok {
+			return w
+		}
+		return &lockedWriter{mu: mu, w: w}
+	}
+	muOut := new(sync.Mutex)
+	muErr := muOut
+	if !sameWriter(stdout, stderr) {
+		muErr = new(sync.Mutex)
+	}
+	return wrap(stdout, muOut), wrap(stderr, muErr)
+}
+
+func sameWriter(a, b io.Writer) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ta, tb := reflect.TypeOf(a), reflect.TypeOf(b)
+	return ta == tb && ta.Comparable() && a == b
+}
+
 func (s *Shell) initialize() error {
 	opts := []interp.RunnerOption{
 		// Like Bash, only an interactive shell expands aliases by default;
@@ -214,6 +256,18 @@ func (s *Shell) initialize() error {
 			interp.StatHandler(backend.Stat),
 			interp.AccessHandler(backend.Access),
 		)
+	} else {
+		// interp applies its own per-runner umask (starting at 0022) before
+		// calling OpenHandler. For host execution, restore 0666 on creation so
+		// the OS kernel applies the live process umask directly — avoiding
+		// double masking and staying consistent after subshell umask changes.
+		defaultOpen := interp.DefaultOpenHandler()
+		opts = append(opts, interp.OpenHandler(func(ctx context.Context, path string, flag int, perm os.FileMode) (io.ReadWriteCloser, error) {
+			if flag&os.O_CREATE != 0 {
+				perm = 0o666
+			}
+			return defaultOpen(ctx, path, flag, perm)
+		}))
 	}
 
 	s.parser = syntax.NewParser()
@@ -245,7 +299,6 @@ func (s *Shell) initialize() error {
 		return err
 	}
 	s.runner = runner
-	s.syncRunnerUmask()
 	if s.interactive {
 		// Non-interactive runs apply these after resetting the runner; an
 		// interactive shell never resets, so the startup file sees them.
@@ -331,7 +384,6 @@ func (s *Shell) Run(ctx context.Context) error {
 // apply on top of a freshly reset interpreter.
 func (s *Shell) resetForInvocation() error {
 	s.runner.Reset()
-	s.syncRunnerUmask()
 	s.opts.reset(s.interactive)
 	s.aliases.reset()
 	if err := s.applySetArgs(); err != nil {
@@ -343,20 +395,6 @@ func (s *Shell) resetForInvocation() error {
 		s.runner.Params = nil
 	}
 	return nil
-}
-
-// syncRunnerUmask aligns interp's internal umask (which defaults to 0022 after
-// New/Reset) with the host process umask so redirections honor an inherited
-// umask such as 0002 or 0000. Virtual backends keep interp's own umask.
-func (s *Shell) syncRunnerUmask() {
-	if s.runner == nil || s.cfg.Backend != nil {
-		return
-	}
-	mask, err := getUmask()
-	if err != nil || mask == 0o022 {
-		return
-	}
-	_ = s.runner.Run(context.Background(), parseStmt(fmt.Sprintf("builtin umask %04o 2>&-", mask)))
 }
 
 // applySetArgs applies the "set"-style options from the command line, such

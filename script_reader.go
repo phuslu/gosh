@@ -206,6 +206,8 @@ func (s *Shell) runScript(ctx context.Context, r *scriptReader, name string) err
 		}
 	}
 	finishErr := s.finishScript(ctx, name, status)
+	// Intentionally preserve fatalErr (from interp.Fatal) over a plain
+	// ExitStatus from the EXIT trap so callers keep the fatal cause.
 	if fatalErr != nil && (finishErr == nil || IsExitStatus(finishErr)) {
 		return fatalErr
 	}

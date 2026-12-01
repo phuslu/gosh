@@ -22,14 +22,6 @@ func newShellEnviron(base expand.Environ, version string) *shellEnviron {
 	return &shellEnviron{base: base, version: version, start: time.Now(), overlay: make(map[string]expand.Variable)}
 }
 
-// installShellOptionVariable wraps runner.Env with newShellEnviron.
-func installShellOptionVariable(runner *interp.Runner, version string) {
-	if runner == nil {
-		return
-	}
-	runner.Env = newShellEnviron(runner.Env, version)
-}
-
 type shellEnviron struct {
 	mu      sync.RWMutex
 	base    expand.Environ

@@ -199,9 +199,14 @@ process tree, or Bash internals may behave differently. Treat `gosh` as a small,
 embeddable shell with strong Bash compatibility for common scripts and
 interactive workflows, not as a login-shell replacement.
 
-Job control (`jobs`, `fg`, `bg`, `disown`, and terminal process-group
-management) is intentionally outside the current roadmap and remains a known
-limitation.
+Full terminal job control (`fg`, `bg`, suspended jobs, and terminal
+process-group management) is intentionally outside the current roadmap and
+remains a known limitation. Minimal background job builtins (`jobs`, `kill`,
+`disown`, `wait`) are provided by `mvdan.cc/sh/v3`, but because `gosh`
+installs custom call and exec handlers, `$!` and `jobs -p` report synthetic
+job IDs (`g1`, `g2`, ...) rather than host OS PIDs; they work with `wait`
+and `kill` inside `gosh`, while external tools such as `ps -p $!` or PID
+files expecting a numeric OS PID will not recognize them.
 
 Interactive history follows Bash semantics for `cmdhist` and `lithist`:
 multi-line commands are stored as one entry by default, with newlines
@@ -215,7 +220,7 @@ Unlike Bash, gosh does not default `HISTFILESIZE` to `HISTSIZE`, so an unset
 `HISTFILESIZE` leaves the file untruncated, and multiline entries use the
 `# gosh-history-v1 <base64>` encoding introduced by earlier versions.
 
-As of `mvdan.cc/sh/v3` v3.14.1, `$-` only reports the interpreter's POSIX
+As of `mvdan.cc/sh/v3` v3.15.0, `$-` only reports the interpreter's POSIX
 option flags, so Bash flags like `i`, `m`, `h`, `B`, `H`, and `s` are not
 present. Use `GOSH_INTERACTIVE` to detect interactive sessions in startup
 files.

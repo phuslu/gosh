@@ -58,6 +58,7 @@ const (
 	umaskCommand    = "__gosh_umask"
 	ulimitCommand   = "__gosh_ulimit"
 	printfCommand   = "__gosh_printf"
+	killCommand     = "__gosh_kill"
 )
 
 // compatBuiltin is one Bash builtin that gosh rewrites before the
@@ -86,6 +87,7 @@ var compatBuiltins = map[string]compatBuiltin{
 	"trap":     {shadowable: true, rewrite: callDeps.rewriteTrap},
 	"umask":    {shadowable: true, rewrite: callDeps.rewriteUmask},
 	"ulimit":   {shadowable: true, rewrite: sentinelRewrite(ulimitCommand)},
+	"kill":     {shadowable: true, rewrite: callDeps.rewriteKill},
 	"set":      {rewrite: callDeps.rewriteSet},
 	"history":  {rewrite: callDeps.rewriteHistory},
 	"fc":       {rewrite: callDeps.rewriteFc},
@@ -96,7 +98,6 @@ var compatBuiltins = map[string]compatBuiltin{
 // "command" prefix handling because they are not builtins in the first place.
 var compatCommands = map[string]func(d callDeps, ctx context.Context, argv []string) ([]string, bool){
 	"wget":   callDeps.rewriteWget,
-	"kill":   callDeps.rewriteKill,
 	"newgrp": callDeps.rewriteExternalPath,
 }
 
@@ -354,8 +355,7 @@ func (d callDeps) rewriteWget(ctx context.Context, argv []string) ([]string, boo
 }
 
 // rewriteUmask delegates to upstream interp's per-runner umask when a virtual
-// Backend is configured, and otherwise runs gosh's host-process umask builtin
-// (which also keeps interp's internal umask in sync).
+// Backend is configured, and otherwise runs gosh's host-process umask builtin.
 func (d callDeps) rewriteUmask(ctx context.Context, argv []string) ([]string, bool) {
 	if d.hasBackend {
 		return nil, false
@@ -363,52 +363,127 @@ func (d callDeps) rewriteUmask(ctx context.Context, argv []string) ([]string, bo
 	return sentinelArgs(umaskCommand, argv[1:]), true
 }
 
-// rewriteKill lets upstream interp's kill builtin handle jobspecs (%1, %+, ...),
-// synthetic background job IDs from $! (g1, g2, ...), -l/-L, and usage errors,
-// while forwarding numeric OS PIDs to the external kill binary so signaling
-// arbitrary host processes (such as kill -0 $$) continues to work.
+// rewriteKill delegates to upstream interp's kill builtin when a virtual
+// Backend is configured, and otherwise runs killCommand so jobspecs (%...),
+// synthetic background job IDs (gN), and external numeric PIDs all work —
+// including when mixed in one invocation or invoked via "command"/"builtin".
 func (d callDeps) rewriteKill(ctx context.Context, argv []string) ([]string, bool) {
-	if d.hasBackend || d.functionDefined(argv[0]) {
+	if d.hasBackend {
 		return nil, false
 	}
-	if !killTargetsExternalPIDs(argv[1:]) {
-		return nil, false
-	}
-	return d.rewriteExternalPath(ctx, argv)
+	return sentinelArgs(killCommand, argv[1:]), true
 }
 
-// killTargetsExternalPIDs reports whether args to kill specify at least one
-// target and all targets look like external OS PIDs rather than jobspecs (%...)
-// or interp's synthetic background job IDs (g<digits>).
-func killTargetsExternalPIDs(args []string) bool {
+// runKill dispatches kill targets in argument order: jobspecs (%...) and
+// interp's synthetic background job IDs (g<digits>) go to upstream interp's
+// kill builtin, while external OS PIDs go to the host kill binary.
+func runKill(ctx context.Context, next interp.ExecHandlerFunc, args []string) error {
+	hc := interp.HandlerCtx(ctx)
+	jobSigArgs, extSigArgs, targets, delegate := parseKillArgs(args)
+	if delegate {
+		return hc.Builtin(ctx, append([]string{"kill"}, args...))
+	}
+
+	var extPath string
+	var lookedUpExt bool
+	var firstErr error
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		if firstErr == nil || (IsExitStatus(firstErr) && !IsExitStatus(err)) {
+			firstErr = err
+		}
+	}
+
+	for i := 0; i < len(targets); {
+		isJob := isKillJobTarget(targets[i])
+		j := i + 1
+		for j < len(targets) && isKillJobTarget(targets[j]) == isJob {
+			j++
+		}
+		batch := targets[i:j]
+		i = j
+
+		if isJob {
+			cmd := make([]string, 0, 1+len(jobSigArgs)+len(batch))
+			cmd = append(cmd, "kill")
+			cmd = append(cmd, jobSigArgs...)
+			cmd = append(cmd, batch...)
+			recordErr(hc.Builtin(ctx, cmd))
+			continue
+		}
+
+		if !lookedUpExt {
+			lookedUpExt = true
+			if p, err := interp.LookPathDir(hc.Dir, hc.Env, "kill"); err == nil {
+				extPath = p
+			}
+		}
+		if extPath == "" {
+			cmd := make([]string, 0, 1+len(jobSigArgs)+len(batch))
+			cmd = append(cmd, "kill")
+			cmd = append(cmd, jobSigArgs...)
+			cmd = append(cmd, batch...)
+			recordErr(hc.Builtin(ctx, cmd))
+			continue
+		}
+		cmd := make([]string, 0, 1+len(extSigArgs)+len(batch))
+		cmd = append(cmd, extPath)
+		cmd = append(cmd, extSigArgs...)
+		cmd = append(cmd, batch...)
+		recordErr(next(ctx, cmd))
+	}
+	return firstErr
+}
+
+// parseKillArgs splits kill's leading signal option (and optional "--") from
+// its target operands. It sets delegate=true for -l/-L or malformed/empty calls
+// that should be handed verbatim to upstream interp's kill builtin.
+func parseKillArgs(args []string) (jobSigArgs, extSigArgs, targets []string, delegate bool) {
 	if len(args) == 0 {
-		return false
+		return nil, nil, nil, true
 	}
 	i := 0
-	if len(args[i]) > 1 && args[i][0] == '-' {
-		opt := args[i][1:]
-		i++
+	if len(args[0]) > 1 && args[0][0] == '-' {
+		opt := args[0][1:]
+		i = 1
 		switch opt {
 		case "-":
+			extSigArgs = []string{"--"}
 		case "l", "L":
-			return false
+			return nil, nil, nil, true
 		case "s", "n":
-			if i >= len(args) {
-				return false
+			if len(args) < 2 {
+				return nil, nil, nil, true
 			}
-			i++
+			jobSigArgs = []string{args[0], args[1]}
+			// Host kill(1) accepts -s <sig> (including numeric signals) but
+			// not Bash's -n flag.
+			extSigArgs = []string{"-s", args[1]}
+			i = 2
+			if i < len(args) && args[i] == "--" {
+				extSigArgs = append(extSigArgs, "--")
+				i++
+			}
+		default:
+			jobSigArgs = []string{args[0]}
+			extSigArgs = []string{args[0]}
+			if i < len(args) && args[i] == "--" {
+				extSigArgs = append(extSigArgs, "--")
+				i++
+			}
 		}
 	}
-	targets := args[i:]
+	targets = args[i:]
 	if len(targets) == 0 {
-		return false
+		return nil, nil, nil, true
 	}
-	for _, target := range targets {
-		if strings.HasPrefix(target, "%") || isSyntheticJobID(target) {
-			return false
-		}
-	}
-	return true
+	return jobSigArgs, extSigArgs, targets, false
+}
+
+func isKillJobTarget(s string) bool {
+	return strings.HasPrefix(s, "%") || isSyntheticJobID(s)
 }
 
 func isSyntheticJobID(s string) bool {
@@ -458,10 +533,7 @@ var sentinelBuiltins = map[string]func(ctx context.Context, d callDeps, args []s
 		return builtinStatus(ctx, builtinUlimit(args, interp.HandlerCtx(ctx).Stdout))
 	},
 	umaskCommand: func(ctx context.Context, d callDeps, args []string) error {
-		hc := interp.HandlerCtx(ctx)
-		return builtinStatus(ctx, builtinUmask(args, hc.Stdout, func(mask int) {
-			_ = hc.Builtin(ctx, []string{"umask", fmt.Sprintf("%04o", mask)})
-		}))
+		return builtinStatus(ctx, builtinUmask(args, interp.HandlerCtx(ctx).Stdout))
 	},
 	printfCommand: func(ctx context.Context, d callDeps, args []string) error {
 		hc := interp.HandlerCtx(ctx)
@@ -544,6 +616,9 @@ func execHandler(deps callDeps, execBackend interp.ExecHandlerFunc) func(interp.
 	return func(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
 		return func(ctx context.Context, args []string) error {
 			if len(args) > 0 {
+				if args[0] == killCommand {
+					return runKill(ctx, next, args[1:])
+				}
 				if run, ok := sentinelBuiltins[args[0]]; ok {
 					return run(ctx, deps, args[1:])
 				}

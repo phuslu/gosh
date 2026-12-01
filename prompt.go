@@ -812,7 +812,8 @@ func runSubshell(ctx context.Context, runner *interp.Runner, stdin io.Reader, st
 	}
 	sub := runner.Subshell()
 	var buf bytes.Buffer
-	if err := interp.StdIO(stdin, &buf, stderr)(sub); err != nil {
+	out := &lockedWriter{mu: new(sync.Mutex), w: &buf}
+	if err := interp.StdIO(stdin, out, stderr)(sub); err != nil {
 		return "", err
 	}
 	if err := sub.Run(ctx, prog); err != nil {

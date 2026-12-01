@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -1685,6 +1686,13 @@ func TestLastpipeOption(t *testing.T) {
 	}
 }
 
+func installShellOptionVariable(runner *interp.Runner, version string) {
+	if runner == nil {
+		return
+	}
+	runner.Env = newShellEnviron(runner.Env, version)
+}
+
 func TestKillJobsAndExternalPIDs(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	script := `
@@ -1695,6 +1703,7 @@ func TestKillJobsAndExternalPIDs(t *testing.T) {
 		wait "$pid" 2>/dev/null
 		echo "killed-bg:$?"
 		sleep 30 &
+		kill -s 0 -- %+ && echo "spec-0-ok"
 		kill %+
 		wait %+ 2>/dev/null
 		echo "killed-spec:$?"
@@ -1702,6 +1711,19 @@ func TestKillJobsAndExternalPIDs(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		script += `
 		kill -0 $$ && echo "ext-pid-ok"
+		command kill -0 $$ && echo "cmd-kill-ok"
+		builtin kill -0 $$ && echo "builtin-kill-ok"
+		kill -n 0 $$ && echo "kill-n-ok"
+		kill -s 0 -- $$ && echo "kill-s-dashdash-ok"
+		sleep 30 &
+		kill -0 $$ %+ && echo "mixed-0-ok"
+		kill %+
+		wait %+ 2>/dev/null
+		kill() { echo "fn-kill"; }
+		kill -0 $$
+		builtin kill -0 $$ && echo "shadow-builtin-ok"
+		command kill -0 $$ && echo "shadow-command-ok"
+		unset -f kill
 		`
 	}
 	err := Run(Config{
@@ -1713,12 +1735,64 @@ func TestKillJobsAndExternalPIDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run failed: %v\nstderr: %s", err, stderr.String())
 	}
-	want := "g1\nkilled-bg:143\nkilled-spec:143\n"
+	want := "g1\nkilled-bg:143\nspec-0-ok\nkilled-spec:143\n"
 	if runtime.GOOS != "windows" {
-		want += "ext-pid-ok\n"
+		want += "ext-pid-ok\ncmd-kill-ok\nbuiltin-kill-ok\nkill-n-ok\nkill-s-dashdash-ok\nmixed-0-ok\nfn-kill\nshadow-builtin-ok\nshadow-command-ok\n"
 	}
 	if got := stdout.String(); got != want {
 		t.Fatalf("stdout = %q, want %q\nstderr: %s", got, want, stderr.String())
+	}
+}
+
+func TestKillMixedExternalProcessAndJob(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no POSIX kill signals on Windows")
+	}
+	cmd := exec.Command("sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start sleep: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	var stdout, stderr bytes.Buffer
+	script := fmt.Sprintf(`
+		sleep 30 &
+		kill %d %%+
+		echo "kill-rc:$?"
+		wait %%+ 2>/dev/null
+		echo "job-rc:$?"
+	`, cmd.Process.Pid)
+	err := Run(Config{
+		Args:   []string{"gosh", "-c", script},
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Env:    testEnv(t),
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v\nstderr: %s", err, stderr.String())
+	}
+	if got, want := stdout.String(), "kill-rc:0\njob-rc:143\n"; got != want {
+		t.Fatalf("stdout = %q, want %q\nstderr: %s", got, want, stderr.String())
+	}
+	if waitErr := cmd.Wait(); waitErr == nil {
+		t.Fatal("external sleep exited cleanly; expected it to be killed")
+	}
+}
+
+func TestUmaskSubshellRelaxationSyncsRedirection(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no umask on Windows")
+	}
+	dir := t.TempDir()
+	got := runDifferentialShell(t, testGoshBinary, []string{"-c", `(umask 000); umask; : > z; ls -l z | cut -c1-10`}, nil, nil, dir)
+	if got.code != 0 {
+		t.Fatalf("gosh failed (rc=%d): stderr=%q", got.code, got.stderr)
+	}
+	if want := "0000\n-rw-rw-rw-\n"; got.stdout != want {
+		t.Fatalf("stdout = %q, want %q\nstderr: %s", got.stdout, want, got.stderr)
 	}
 }
 
