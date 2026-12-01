@@ -202,7 +202,7 @@ func (s *Shell) initialize() error {
 		// scripts can still opt in with "shopt -s expand_aliases".
 		interp.Interactive(s.interactive),
 		interp.StdIO(s.runnerStdin, s.stdout, s.stderr),
-		interp.Env(expand.ListEnviron(s.env...)),
+		interp.Env(newShellEnviron(expand.ListEnviron(s.env...), s.version)),
 	}
 	if s.dir != "" {
 		opts = append(opts, interp.Dir(s.dir))
@@ -245,7 +245,7 @@ func (s *Shell) initialize() error {
 		return err
 	}
 	s.runner = runner
-	installShellOptionVariable(runner, s.version)
+	s.syncRunnerUmask()
 	if s.interactive {
 		// Non-interactive runs apply these after resetting the runner; an
 		// interactive shell never resets, so the startup file sees them.
@@ -331,6 +331,7 @@ func (s *Shell) Run(ctx context.Context) error {
 // apply on top of a freshly reset interpreter.
 func (s *Shell) resetForInvocation() error {
 	s.runner.Reset()
+	s.syncRunnerUmask()
 	s.opts.reset(s.interactive)
 	s.aliases.reset()
 	if err := s.applySetArgs(); err != nil {
@@ -342,6 +343,20 @@ func (s *Shell) resetForInvocation() error {
 		s.runner.Params = nil
 	}
 	return nil
+}
+
+// syncRunnerUmask aligns interp's internal umask (which defaults to 0022 after
+// New/Reset) with the host process umask so redirections honor an inherited
+// umask such as 0002 or 0000. Virtual backends keep interp's own umask.
+func (s *Shell) syncRunnerUmask() {
+	if s.runner == nil || s.cfg.Backend != nil {
+		return
+	}
+	mask, err := getUmask()
+	if err != nil || mask == 0o022 {
+		return
+	}
+	_ = s.runner.Run(context.Background(), parseStmt(fmt.Sprintf("builtin umask %04o 2>&-", mask)))
 }
 
 // applySetArgs applies the "set"-style options from the command line, such
@@ -571,6 +586,14 @@ func (s *Shell) runStdinScript(ctx context.Context) error {
 }
 
 func (s *Shell) runInteractive(ctx context.Context) error {
+	bgCtx, stopBg := context.WithCancel(ctx)
+	_ = interp.BackgroundContext(bgCtx)(s.runner)
+	defer func() {
+		stopBg()
+		s.runner.WaitBackground()
+		_ = interp.BackgroundContext(nil)(s.runner)
+	}()
+
 	prompts := s.newPromptEnv()
 	promptFallback := defaultPrompt(s.version)
 	promptSeq := 1

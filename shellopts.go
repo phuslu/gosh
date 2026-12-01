@@ -11,20 +11,23 @@ import (
 	"mvdan.cc/sh/v3/interp"
 )
 
-// installShellOptionVariable wraps the interpreter environment with the
-// gosh-specific BASH_VERSION value, Bash's dynamic variables the
-// interpreter lacks, and a small overlay that lets gosh-owned runtime state
-// (such as COLUMNS) be written without reaching into unexported
-// interp.Runner fields.
+// newShellEnviron wraps base with the gosh-specific BASH_VERSION value,
+// Bash's dynamic variables the interpreter lacks, and a small overlay that lets
+// gosh-owned runtime state (such as COLUMNS) be written without reaching into
+// unexported interp.Runner fields.
+func newShellEnviron(base expand.Environ, version string) *shellEnviron {
+	if base == nil {
+		base = expand.ListEnviron()
+	}
+	return &shellEnviron{base: base, version: version, start: time.Now(), overlay: make(map[string]expand.Variable)}
+}
+
+// installShellOptionVariable wraps runner.Env with newShellEnviron.
 func installShellOptionVariable(runner *interp.Runner, version string) {
 	if runner == nil {
 		return
 	}
-	base := runner.Env
-	if base == nil {
-		base = expand.ListEnviron()
-	}
-	runner.Env = &shellEnviron{base: base, version: version, start: time.Now(), overlay: make(map[string]expand.Variable)}
+	runner.Env = newShellEnviron(runner.Env, version)
 }
 
 type shellEnviron struct {
@@ -133,6 +136,7 @@ var shellOptionTable = []shellOptionDesc{
 	{name: "expand_aliases", upstream: true, interactiveOn: true},
 	{name: "extglob", upstream: true},
 	{name: "globstar", upstream: true},
+	{name: "lastpipe", upstream: true},
 	{name: "nocaseglob", upstream: true},
 	{name: "nullglob", upstream: true},
 	{name: "assoc_expand_once"},
@@ -167,7 +171,6 @@ var shellOptionTable = []shellOptionDesc{
 	{name: "huponexit"},
 	{name: "inherit_errexit", defaultOn: true},
 	{name: "interactive_comments", defaultOn: true},
-	{name: "lastpipe"},
 	{name: "lithist", managed: true},
 	{name: "localvar_inherit"},
 	{name: "localvar_unset"},

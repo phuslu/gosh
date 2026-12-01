@@ -3,6 +3,7 @@ package gosh
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"io/fs"
 	"os"
@@ -167,6 +168,48 @@ func TestBackendExecErrorBecomesStatus(t *testing.T) {
 	if ExitCode(err) != 7 {
 		t.Fatalf("ExitCode = %d, want 7 (err: %v)", ExitCode(err), err)
 	}
+}
+
+func TestBackendExecExitAndFatal(t *testing.T) {
+	t.Run("Exit", func(t *testing.T) {
+		backend := &mockBackend{execErr: interp.Exit(9)}
+		var stdout bytes.Buffer
+		err := Run(Config{
+			Args:    []string{"gosh", "-c", "trap 'echo trapped' EXIT; some-command; echo after"},
+			Stdout:  &stdout,
+			Stderr:  io.Discard,
+			Env:     testEnv(t),
+			Backend: backend,
+		})
+		if ExitCode(err) != 9 {
+			t.Fatalf("ExitCode = %d, want 9 (err: %v)", ExitCode(err), err)
+		}
+		if got := stdout.String(); got != "trapped\n" {
+			t.Fatalf("stdout = %q, want %q", got, "trapped\n")
+		}
+	})
+
+	t.Run("Fatal", func(t *testing.T) {
+		cause := errors.New("backend boom")
+		backend := &mockBackend{execErr: interp.Fatal(42, cause)}
+		var stdout bytes.Buffer
+		err := Run(Config{
+			Args:    []string{"gosh", "-c", "trap 'echo trapped' EXIT; some-command; echo after"},
+			Stdout:  &stdout,
+			Stderr:  io.Discard,
+			Env:     testEnv(t),
+			Backend: backend,
+		})
+		if ExitCode(err) != 42 {
+			t.Fatalf("ExitCode = %d, want 42 (err: %v)", ExitCode(err), err)
+		}
+		if !errors.Is(err, cause) {
+			t.Fatalf("err = %v, want to wrap %v", err, cause)
+		}
+		if got := stdout.String(); got != "trapped\n" {
+			t.Fatalf("stdout = %q, want %q", got, "trapped\n")
+		}
+	})
 }
 
 func equalStringSlices(a, b [][]string) bool {

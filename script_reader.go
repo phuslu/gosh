@@ -172,6 +172,7 @@ func (s *Shell) runScript(ctx context.Context, r *scriptReader, name string) err
 	defer s.exitTrap.hold(false)
 	parser := syntax.NewParser()
 	status := 0
+	var fatalErr error
 	for stmts, err := range parser.InteractiveSeq(r) {
 		if err != nil {
 			// Like Bash, a syntax error ends the script with status 2.
@@ -187,10 +188,14 @@ func (s *Shell) runScript(ctx context.Context, r *scriptReader, name string) err
 		s.expandAliases(stmts...)
 		// Running a File rather than bare statements keeps $0 set to name.
 		err := s.runner.Run(ctx, &syntax.File{Name: name, Stmts: stmts})
+		var exitErr *interp.ExitError
 		var exit interp.ExitStatus
 		switch {
 		case err == nil:
 			status = 0
+		case errors.As(err, &exitErr):
+			status = exitErr.Status()
+			fatalErr = err
 		case errors.As(err, &exit):
 			status = int(exit)
 		default:
@@ -200,7 +205,11 @@ func (s *Shell) runScript(ctx context.Context, r *scriptReader, name string) err
 			break
 		}
 	}
-	return s.finishScript(ctx, name, status)
+	finishErr := s.finishScript(ctx, name, status)
+	if fatalErr != nil && (finishErr == nil || IsExitStatus(finishErr)) {
+		return fatalErr
+	}
+	return finishErr
 }
 
 // finishScript ends a script with status: it runs the held EXIT trap, if

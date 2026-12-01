@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -1111,15 +1112,15 @@ func TestShellOptionTableInvariants(t *testing.T) {
 		"pipefail",
 	}
 	wantBash := []string{
-		"dotglob", "expand_aliases", "extglob", "globstar", "nocaseglob",
-		"nullglob", "assoc_expand_once", "autocd", "cdable_vars", "cdspell",
-		"checkhash", "checkjobs", "checkwinsize", "cmdhist", "compat31",
-		"compat32", "compat40", "compat41", "compat42", "compat43",
+		"dotglob", "expand_aliases", "extglob", "globstar", "lastpipe",
+		"nocaseglob", "nullglob", "assoc_expand_once", "autocd", "cdable_vars",
+		"cdspell", "checkhash", "checkjobs", "checkwinsize", "cmdhist",
+		"compat31", "compat32", "compat40", "compat41", "compat42", "compat43",
 		"compat44", "complete_fullquote", "direxpand", "dirspell", "execfail",
 		"extdebug", "extquote", "failglob", "force_fignore",
 		"globasciiranges", "gnu_errfmt", "histappend", "histreedit",
 		"histverify", "hostcomplete", "huponexit", "inherit_errexit",
-		"interactive_comments", "lastpipe", "lithist", "localvar_inherit",
+		"interactive_comments", "lithist", "localvar_inherit",
 		"localvar_unset", "login_shell", "mailwarn",
 		"no_empty_cmd_completion", "nocasematch", "progcomp", "progcomp_alias",
 		"promptvars", "restricted_shell", "shift_verbose", "sourcepath",
@@ -1142,8 +1143,8 @@ func TestShellOptionTableInvariants(t *testing.T) {
 		"lithist", "progcomp", "promptvars",
 	}
 	wantUpstream := []string{
-		"dotglob", "expand_aliases", "extglob", "globstar", "nocaseglob",
-		"nullglob",
+		"dotglob", "expand_aliases", "extglob", "globstar", "lastpipe",
+		"nocaseglob", "nullglob",
 	}
 	var gotDefaultOn, gotManaged, gotUpstream []string
 	for _, desc := range shellOptionTable {
@@ -1655,5 +1656,105 @@ func TestBindShellCommand(t *testing.T) {
 	}
 	if want := []string{"read ab", `run echo "hi"`, "read c"}; !slices.Equal(events, want) {
 		t.Fatalf("events = %q, want %q", events, want)
+	}
+}
+
+func TestLastpipeOption(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	err := Run(Config{
+		Args: []string{"gosh", "-c", `
+			x=before
+			printf 'after\n' | read x
+			echo "off:$x"
+			shopt -q lastpipe; echo "q1:$?"
+			shopt -s lastpipe
+			shopt -q lastpipe; echo "q2:$?"
+			printf 'after\n' | read x
+			echo "on:$x"
+		`},
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Env:    testEnv(t),
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v\nstderr: %s", err, stderr.String())
+	}
+	want := "off:before\nq1:1\nq2:0\non:after\n"
+	if got := stdout.String(); got != want {
+		t.Fatalf("stdout = %q, want %q\nstderr: %s", got, want, stderr.String())
+	}
+}
+
+func TestKillJobsAndExternalPIDs(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	script := `
+		sleep 30 &
+		pid=$!
+		jobs -p
+		kill "$pid"
+		wait "$pid" 2>/dev/null
+		echo "killed-bg:$?"
+		sleep 30 &
+		kill %+
+		wait %+ 2>/dev/null
+		echo "killed-spec:$?"
+	`
+	if runtime.GOOS != "windows" {
+		script += `
+		kill -0 $$ && echo "ext-pid-ok"
+		`
+	}
+	err := Run(Config{
+		Args:   []string{"gosh", "-c", script},
+		Stdout: &stdout,
+		Stderr: &stderr,
+		Env:    testEnv(t),
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v\nstderr: %s", err, stderr.String())
+	}
+	want := "g1\nkilled-bg:143\nkilled-spec:143\n"
+	if runtime.GOOS != "windows" {
+		want += "ext-pid-ok\n"
+	}
+	if got := stdout.String(); got != want {
+		t.Fatalf("stdout = %q, want %q\nstderr: %s", got, want, stderr.String())
+	}
+}
+
+func TestInteractiveBackgroundJobAndDynamicVars(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	in := strings.NewReader(strings.Join([]string{
+		`echo "ver:$BASH_VERSION"`,
+		`[ "$SECONDS" -lt 5 ] && echo "sec:ok"`,
+		`[ -n "$HISTSIZE" ] && echo "hist:$HISTSIZE"`,
+		`sleep 30 &`,
+		`jobs`,
+		`kill %1`,
+		`wait %1 2>/dev/null; echo "bg:done:$?"`,
+		`exit 0`,
+	}, "\n") + "\n")
+	err := Run(Config{
+		Version: "1.2.3",
+		Args:    []string{"gosh", "-i", "--norc"},
+		Stdin:   in,
+		Stdout:  &stdout,
+		Stderr:  &stderr,
+		Env:     testEnv(t),
+	})
+	if err != nil {
+		t.Fatalf("interactive Run failed: %v\nstderr: %s", err, stderr.String())
+	}
+	got := stdout.String()
+	for _, want := range []string{
+		"ver:1.2.3(1)-gosh\n",
+		"sec:ok\n",
+		"hist:500\n",
+		"[1]+  Running",
+		"bg:done:143\n",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("stdout = %q, missing %q\nstderr: %s", got, want, stderr.String())
+		}
 	}
 }

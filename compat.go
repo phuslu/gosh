@@ -84,7 +84,7 @@ var compatBuiltins = map[string]compatBuiltin{
 	"alias":    {shadowable: true, rewrite: callDeps.rewriteAlias},
 	"unalias":  {shadowable: true, rewrite: callDeps.rewriteUnalias},
 	"trap":     {shadowable: true, rewrite: callDeps.rewriteTrap},
-	"umask":    {shadowable: true, rewrite: sentinelRewrite(umaskCommand)},
+	"umask":    {shadowable: true, rewrite: callDeps.rewriteUmask},
 	"ulimit":   {shadowable: true, rewrite: sentinelRewrite(ulimitCommand)},
 	"set":      {rewrite: callDeps.rewriteSet},
 	"history":  {rewrite: callDeps.rewriteHistory},
@@ -96,8 +96,8 @@ var compatBuiltins = map[string]compatBuiltin{
 // "command" prefix handling because they are not builtins in the first place.
 var compatCommands = map[string]func(d callDeps, ctx context.Context, argv []string) ([]string, bool){
 	"wget":   callDeps.rewriteWget,
-	"kill":   callDeps.rewriteKillNewgrp,
-	"newgrp": callDeps.rewriteKillNewgrp,
+	"kill":   callDeps.rewriteKill,
+	"newgrp": callDeps.rewriteExternalPath,
 }
 
 // callHandler builds the compatibility middleware which sits in front of the
@@ -353,7 +353,77 @@ func (d callDeps) rewriteWget(ctx context.Context, argv []string) ([]string, boo
 	return []string{":"}, true
 }
 
-func (d callDeps) rewriteKillNewgrp(ctx context.Context, argv []string) ([]string, bool) {
+// rewriteUmask delegates to upstream interp's per-runner umask when a virtual
+// Backend is configured, and otherwise runs gosh's host-process umask builtin
+// (which also keeps interp's internal umask in sync).
+func (d callDeps) rewriteUmask(ctx context.Context, argv []string) ([]string, bool) {
+	if d.hasBackend {
+		return nil, false
+	}
+	return sentinelArgs(umaskCommand, argv[1:]), true
+}
+
+// rewriteKill lets upstream interp's kill builtin handle jobspecs (%1, %+, ...),
+// synthetic background job IDs from $! (g1, g2, ...), -l/-L, and usage errors,
+// while forwarding numeric OS PIDs to the external kill binary so signaling
+// arbitrary host processes (such as kill -0 $$) continues to work.
+func (d callDeps) rewriteKill(ctx context.Context, argv []string) ([]string, bool) {
+	if d.hasBackend || d.functionDefined(argv[0]) {
+		return nil, false
+	}
+	if !killTargetsExternalPIDs(argv[1:]) {
+		return nil, false
+	}
+	return d.rewriteExternalPath(ctx, argv)
+}
+
+// killTargetsExternalPIDs reports whether args to kill specify at least one
+// target and all targets look like external OS PIDs rather than jobspecs (%...)
+// or interp's synthetic background job IDs (g<digits>).
+func killTargetsExternalPIDs(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	i := 0
+	if len(args[i]) > 1 && args[i][0] == '-' {
+		opt := args[i][1:]
+		i++
+		switch opt {
+		case "-":
+		case "l", "L":
+			return false
+		case "s", "n":
+			if i >= len(args) {
+				return false
+			}
+			i++
+		}
+	}
+	targets := args[i:]
+	if len(targets) == 0 {
+		return false
+	}
+	for _, target := range targets {
+		if strings.HasPrefix(target, "%") || isSyntheticJobID(target) {
+			return false
+		}
+	}
+	return true
+}
+
+func isSyntheticJobID(s string) bool {
+	if len(s) < 2 || s[0] != 'g' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func (d callDeps) rewriteExternalPath(ctx context.Context, argv []string) ([]string, bool) {
 	if d.functionDefined(argv[0]) {
 		return nil, false
 	}
@@ -388,7 +458,10 @@ var sentinelBuiltins = map[string]func(ctx context.Context, d callDeps, args []s
 		return builtinStatus(ctx, builtinUlimit(args, interp.HandlerCtx(ctx).Stdout))
 	},
 	umaskCommand: func(ctx context.Context, d callDeps, args []string) error {
-		return builtinStatus(ctx, builtinUmask(args, interp.HandlerCtx(ctx).Stdout))
+		hc := interp.HandlerCtx(ctx)
+		return builtinStatus(ctx, builtinUmask(args, hc.Stdout, func(mask int) {
+			_ = hc.Builtin(ctx, []string{"umask", fmt.Sprintf("%04o", mask)})
+		}))
 	},
 	printfCommand: func(ctx context.Context, d callDeps, args []string) error {
 		hc := interp.HandlerCtx(ctx)

@@ -363,6 +363,12 @@ func completionContextFromFile(f *syntax.File, src string, cursor int, sentinelI
 	if !ok {
 		return completionContext{}, false
 	}
+	// Here-document delimiters (<<EOF, <<-EOF) are not completion targets.
+	// Since mvdan.cc/sh v3.15 ends unclosed heredocs at EOF without a parse
+	// error, check the AST directly.
+	if completionIsHeredocWord(f, curWord) {
+		return completionContext{}, false
+	}
 
 	if arith := completionArithmExpAt(f, cursor); arith != nil {
 		start := int(arith.Pos().Offset())
@@ -434,6 +440,22 @@ func completionWordAtCursor(f *syntax.File, cursor int, sentinelInserted bool) (
 		return true
 	})
 	return best, best != nil
+}
+
+func completionIsHeredocWord(f *syntax.File, w *syntax.Word) bool {
+	found := false
+	syntax.Walk(f, func(n syntax.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		r, ok := n.(*syntax.Redirect)
+		if ok && (r.Op == syntax.Hdoc || r.Op == syntax.DashHdoc) && r.Word == w {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func completionArithmExpAt(f *syntax.File, cursor int) *syntax.ArithmExp {

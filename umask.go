@@ -13,8 +13,9 @@ const umaskUsage = "umask: usage: umask [-p] [-S] [mode]"
 // octal, symbolically with -S or reusable as input with -p, and sets it from
 // an octal number or a symbolic mode such as u=rwx,g=rx,o= or g-w. The mask
 // belongs to the gosh process, so a subshell setting it changes it for the
-// whole shell.
-func builtinUmask(args []string, stdout io.Writer) error {
+// whole shell. When the mask changes and onSet is non-nil, onSet is called
+// with the new mask so the interpreter's own umask stays in sync.
+func builtinUmask(args []string, stdout io.Writer, onSet func(int)) error {
 	symbolic, reusable := false, false
 	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' {
 		if args[0] == "--" {
@@ -64,6 +65,9 @@ func builtinUmask(args []string, stdout io.Writer) error {
 	}
 	if err := setUmask(mask); err != nil {
 		return fmt.Errorf("umask: %v", err)
+	}
+	if onSet != nil {
+		onSet(mask)
 	}
 	if symbolic {
 		fmt.Fprintln(stdout, umaskSymbolic(mask))

@@ -113,6 +113,14 @@ func TestParseCompletionContextGolden(t *testing.T) {
 			want: completionContext{},
 		},
 		{
+			in:   "cat <<-EOF",
+			want: completionContext{},
+		},
+		{
+			in:   "cat <<",
+			want: completionContext{},
+		},
+		{
 			in:   "echo a |",
 			want: completionContext{isCommand: true},
 		},
